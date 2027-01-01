@@ -8,10 +8,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let fillAllHotKey = GlobalHotKey()
     private let leftHalfHotKey = GlobalHotKey()
     private let rightHalfHotKey = GlobalHotKey()
+    private var trustTimer: Timer?
     private var askedForAccessibility = false
 
+    private lazy var newWindowWatcher = NewWindowWatcher { [weak self] pid, window in
+        self?.fillNewWindow(window, of: pid)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        _ = settings  // turns launch at login on, on the first run
         fillHotKey.onPress = { [weak self] in self?.fillFocusedWindow() }
         fillHotKey.register(.fillWindow)
         fillAllHotKey.onPress = { [weak self] in self?.fillAllWindows() }
@@ -21,7 +25,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rightHalfHotKey.onPress = { [weak self] in self?.moveFocusedWindow(to: .right) }
         rightHalfHotKey.register(.rightHalf)
 
-        if !WindowFiller.isTrusted { askForAccessibility() }
+        if WindowFiller.isTrusted {
+            updateNewWindowWatcher()
+        } else {
+            askForAccessibility()
+            waitForTrust()
+        }
     }
 
     // MARK: Accessibility
@@ -30,6 +39,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !askedForAccessibility else { return }
         askedForAccessibility = true
         WindowFiller.requestTrust()
+    }
+
+    /// Starts watching for new windows once the permission is granted.
+    private func waitForTrust() {
+        trustTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard WindowFiller.isTrusted else { return }
+                timer.invalidate()
+                self?.trustTimer = nil
+                self?.updateNewWindowWatcher()
+            }
+        }
     }
 
     // MARK: Fill
@@ -59,5 +80,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard WindowFiller.isTrusted else { return askForAccessibility() }
         guard let pid = frontPID else { return }
         filler.moveFocusedWindow(of: pid, to: side)
+    }
+
+    private func updateNewWindowWatcher() {
+        if settings.fillNewWindows { newWindowWatcher.start() } else { newWindowWatcher.stop() }
+    }
+
+    private func fillNewWindow(_ window: AXUIElement?, of pid: pid_t) {
+        guard settings.fillNewWindows, pid != ProcessInfo.processInfo.processIdentifier else { return }
+        filler.fillNewWindow(window, of: pid)
     }
 }

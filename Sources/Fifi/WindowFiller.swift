@@ -67,6 +67,51 @@ final class WindowFiller: @unchecked Sendable {
         }
     }
 
+    /// When a new window is looked at, counted from its notification: right away, then once
+    /// more after the app is likely done placing it. Apps often move or resize a window right
+    /// after creating it (restoring its last frame, cascading it), which would undo an early
+    /// fill, and Adobe apps create a window small or off screen and show it at its size a moment
+    /// later. So each look fills the window only if it isn't filled yet.
+    static let newWindowChecks: [TimeInterval] = [0, 0.5]
+
+    /// `fill-new-windows`: fills a window another app just opened (or, with `window` nil, the
+    /// windows of an app that just launched) like `fill-window`: right away, and again if the app
+    /// moves it while it settles. Only document windows shown on the current desktop (see
+    /// `isAdjustable`): dialogs, palettes and popups are left alone.
+    func fillNewWindow(_ window: AXUIElement?, of pid: pid_t) {
+        let screens = Self.currentScreens()
+        let lineUp = Self.linesUp(pid)
+        let start = DispatchTime.now()
+        for delay in Self.newWindowChecks {
+            queue.asyncAfter(deadline: start + delay) { [self] in
+                let stack = Self.onScreenWindows()
+                for candidate in window.map({ [$0] }) ?? Self.windows(of: pid) {
+                    let subrole = Self.attribute(candidate, kAXSubroleAttribute) as? String
+                    guard subrole != kAXDialogSubrole, subrole != kAXSystemDialogSubrole,
+                          Self.isAdjustable(candidate), let current = Self.frame(of: candidate),
+                          Self.depth(of: pid, frame: current, in: stack) != nil,
+                          !Self.isFilled(current, screens: screens, lineUp: lineUp) else { continue }
+                    if lineUp {
+                        lineUpAll(of: pid, with: candidate, current: current, screens: screens)
+                        return
+                    }
+                    fill(candidate, current: current, screens: screens)
+                }
+            }
+        }
+    }
+
+    /// Whether a window at `frame` is already where fill would put it (for a lined-up app: at
+    /// the fill area's left edge, full height).
+    private static func isFilled(_ frame: CGRect, screens: [ScreenArea], lineUp: Bool) -> Bool {
+        guard let screen = screens.max(by: { overlap($0.frame, frame) < overlap($1.frame, frame) }) else { return false }
+        let area = filledFrame(visible: screen.visible)
+        if lineUp {
+            return abs(frame.minX - area.minX) < 2 && abs(frame.minY - area.minY) < 2 && abs(frame.height - area.height) < 2
+        }
+        return close(frame, area)
+    }
+
     /// `fill-all`: every eligible window on the current desktop (all apps, all screens) fills its
     /// screen, back to front so only the frontmost change shows.
     /// `frontPID`: the app you're working in; its focused window is always included, even when
