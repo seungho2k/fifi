@@ -8,9 +8,9 @@ import ApplicationServices
 /// background queue with a short timeout, so a busy app can't stall fifi.
 final class WindowFiller: @unchecked Sendable {
     /// Space between the screen's sides and a filled window.
-    static let screenSideMargin: CGFloat = 8
+    static let screenSideMargin: CGFloat = 16
     /// Space above and below a filled window (inside the menu bar and Dock).
-    static let screenVerticalMargin: CGFloat = 8
+    static let screenVerticalMargin: CGFloat = 16
 
     /// The frame a filled window gets on a screen whose usable area is `visible`.
     static func filledFrame(visible: CGRect) -> CGRect {
@@ -64,43 +64,6 @@ final class WindowFiller: @unchecked Sendable {
                 return
             }
             fill(window, current: current, screens: screens)
-        }
-    }
-
-    /// How long a new window gets to settle before it's filled (apps often place a window right
-    /// after creating it).
-    static let newWindowDelay: TimeInterval = 0.3
-
-    /// Later looks at a new window that wasn't ready to fill yet (Adobe apps create a window
-    /// small or off screen and show it at its size a moment later).
-    static let newWindowRetries: [TimeInterval] = [0.7, 1.5]
-
-    /// `fill-new-windows`: fills a window another app just opened (or, with `window` nil, the
-    /// windows of an app that just launched) like `fill-window`, once it has settled. Only
-    /// document windows shown on the current desktop (see `isAdjustable`): dialogs, palettes and
-    /// popups are left alone.
-    func fillNewWindow(_ window: AXUIElement?, of pid: pid_t, attempt: Int = 0) {
-        let screens = Self.currentScreens()
-        let lineUp = Self.linesUp(pid)
-        let delay = attempt == 0 ? Self.newWindowDelay : Self.newWindowRetries[attempt - 1]
-        queue.asyncAfter(deadline: .now() + delay) { [self] in
-            let stack = Self.onScreenWindows()
-            for candidate in window.map({ [$0] }) ?? Self.windows(of: pid) {
-                let subrole = Self.attribute(candidate, kAXSubroleAttribute) as? String
-                guard subrole != kAXDialogSubrole, subrole != kAXSystemDialogSubrole,
-                      Self.isAdjustable(candidate), let current = Self.frame(of: candidate),
-                      Self.depth(of: pid, frame: current, in: stack) != nil else {
-                    if let window, attempt < Self.newWindowRetries.count {
-                        DispatchQueue.main.async { self.fillNewWindow(window, of: pid, attempt: attempt + 1) }
-                    }
-                    continue
-                }
-                if lineUp {
-                    lineUpAll(of: pid, with: candidate, current: current, screens: screens)
-                    return
-                }
-                fill(candidate, current: current, screens: screens)
-            }
         }
     }
 
@@ -158,12 +121,44 @@ final class WindowFiller: @unchecked Sendable {
         Self.setFrame(Self.filledFrame(visible: screen.visible), of: window, from: current)
     }
 
+    // MARK: Split halves
+
+    /// Space between the left and right halves.
+    static let splitGap: CGFloat = 16
+
+    /// The left and right halves of the fill area on a screen whose usable area is `visible`.
+    static func halfFrames(visible: CGRect) -> (left: CGRect, right: CGRect) {
+        let area = filledFrame(visible: visible)
+        let width = ((area.width - splitGap) / 2).rounded(.down)
+        let left = CGRect(x: area.minX, y: area.minY, width: width, height: area.height)
+        let right = CGRect(x: area.maxX - width, y: area.minY, width: width, height: area.height)
+        return (left, right)
+    }
+
+    enum Side { case left, right }
+
+    /// `left-half` / `right-half`: the focused window of `pid` takes that half of the screen
+    /// it's mostly on.
+    func moveFocusedWindow(of pid: pid_t, to side: Side) {
+        let screens = Self.currentScreens()
+        queue.async {
+            guard let window = Self.focusedWindow(of: pid),
+                  Self.isAdjustable(window, anySize: true), let current = Self.frame(of: window),
+                  let screen = screens.max(by: { Self.overlap($0.frame, current) < Self.overlap($1.frame, current) })
+            else { return }
+            let halves = Self.halfFrames(visible: screen.visible)
+            Self.setFrame(side == .left ? halves.left : halves.right, of: window, from: current)
+        }
+    }
+
     // MARK: Lined-up apps
 
-    /// Apps whose windows aren't widened by fill: each one fills the height at its smallest
-    /// width at the left edge, on top of each other. KakaoTalk's chat windows are narrow by
-    /// design, and a full-width one is mostly empty.
+    /// Apps whose windows aren't widened by fill: each one fills the height at the main
+    /// window's smallest width, at the left edge, on top of each other. KakaoTalk's chat windows
+    /// are narrow by design, and a full-width one is mostly empty.
     static let lineUpBundleIDs: Set<String> = ["com.kakao.KakaoTalkMac"]
+    /// The main window of a lined-up app (its `AXIdentifier`): KakaoTalk's friends/chats/more window.
+    static let lineUpMainWindowIDs: Set<String> = ["Main Window"]
 
     static func linesUp(_ pid: pid_t) -> Bool {
         NSRunningApplication(processIdentifier: pid)?.bundleIdentifier.map(lineUpBundleIDs.contains) ?? false
@@ -181,15 +176,22 @@ final class WindowFiller: @unchecked Sendable {
         lineUpWindows(group, screens: screens)
     }
 
-    /// Lines up one app's windows on each screen (queue only): each fills the fill area's height
-    /// at its smallest width (asked for 1pt, the app clamps it), at the area's left edge, on top
-    /// of each other.
+    /// Lines up one app's windows (queue only): each fills the fill area's height at the area's
+    /// left edge, on top of each other. The main window takes its smallest width (asked for 1pt,
+    /// the app clamps it), and the others take the main window's width (or their own smallest
+    /// width, if that's wider or the main window isn't among them).
     private func lineUpWindows(_ group: [(window: AXUIElement, current: CGRect)], screens: [ScreenArea]) {
-        for (window, current) in group {
+        let mainIndex = group.firstIndex {
+            Self.lineUpMainWindowIDs.contains(Self.attribute($0.window, kAXIdentifierAttribute) as? String ?? "")
+        }
+        var width: CGFloat = 1
+        for k in mainIndex.map({ [$0] + group.indices.filter { $0 != mainIndex } }) ?? Array(group.indices) {
+            let (window, current) = group[k]
             guard let screen = screens.max(by: { Self.overlap($0.frame, current) < Self.overlap($1.frame, current) })
             else { continue }
             let area = Self.filledFrame(visible: screen.visible)
-            Self.setFrame(CGRect(x: area.minX, y: area.minY, width: 1, height: area.height), of: window, from: current)
+            Self.setFrame(CGRect(x: area.minX, y: area.minY, width: width, height: area.height), of: window, from: current)
+            if k == mainIndex { width = Self.frame(of: window)?.width ?? 1 }
         }
     }
 
