@@ -71,7 +71,8 @@ final class WindowFiller: @unchecked Sendable {
     /// more after the app is likely done placing it. Apps often move or resize a window right
     /// after creating it (restoring its last frame, cascading it), which would undo an early
     /// fill, and Adobe apps create a window small or off screen and show it at its size a moment
-    /// later. So each look fills the window only if it isn't filled yet.
+    /// later. So each look fills the window only if it isn't filled yet (a lined-up app's windows
+    /// are lined up again each time).
     static let newWindowChecks: [TimeInterval] = [0, 0.5]
 
     /// `fill-new-windows`: fills a window another app just opened (or, with `window` nil, the
@@ -89,27 +90,23 @@ final class WindowFiller: @unchecked Sendable {
                     let subrole = Self.attribute(candidate, kAXSubroleAttribute) as? String
                     guard subrole != kAXDialogSubrole, subrole != kAXSystemDialogSubrole,
                           Self.isAdjustable(candidate), let current = Self.frame(of: candidate),
-                          Self.depth(of: pid, frame: current, in: stack) != nil,
-                          !Self.isFilled(current, screens: screens, lineUp: lineUp) else { continue }
+                          Self.depth(of: pid, frame: current, in: stack) != nil else { continue }
                     if lineUp {
+                        // Lined up every time: where a window belongs depends on the others.
                         lineUpAll(of: pid, with: candidate, current: current, screens: screens)
                         return
                     }
+                    guard !Self.isFilled(current, screens: screens) else { continue }
                     fill(candidate, current: current, screens: screens)
                 }
             }
         }
     }
 
-    /// Whether a window at `frame` is already where fill would put it (for a lined-up app: at
-    /// the fill area's left edge, full height).
-    private static func isFilled(_ frame: CGRect, screens: [ScreenArea], lineUp: Bool) -> Bool {
+    /// Whether a window at `frame` is already where fill would put it.
+    private static func isFilled(_ frame: CGRect, screens: [ScreenArea]) -> Bool {
         guard let screen = screens.max(by: { overlap($0.frame, frame) < overlap($1.frame, frame) }) else { return false }
-        let area = filledFrame(visible: screen.visible)
-        if lineUp {
-            return abs(frame.minX - area.minX) < 2 && abs(frame.minY - area.minY) < 2 && abs(frame.height - area.height) < 2
-        }
-        return close(frame, area)
+        return close(frame, filledFrame(visible: screen.visible))
     }
 
     /// `fill-all`: every eligible window on the current desktop (all apps, all screens) fills its
@@ -199,14 +196,30 @@ final class WindowFiller: @unchecked Sendable {
     // MARK: Lined-up apps
 
     /// Apps whose windows aren't widened by fill: each one fills the height at the main
-    /// window's smallest width, at the left edge, on top of each other. KakaoTalk's chat windows
-    /// are narrow by design, and a full-width one is mostly empty.
+    /// window's smallest width, and the app's windows line up left to right, its main window
+    /// first. KakaoTalk's
+    /// chat windows are narrow by design, and a full-width one is mostly empty.
     static let lineUpBundleIDs: Set<String> = ["com.kakao.KakaoTalkMac"]
     /// The main window of a lined-up app (its `AXIdentifier`): KakaoTalk's friends/chats/more window.
     static let lineUpMainWindowIDs: Set<String> = ["Main Window"]
+    /// Space between lined-up windows: none, they sit flush.
+    static let lineUpGap: CGFloat = 0
 
     static func linesUp(_ pid: pid_t) -> Bool {
         NSRunningApplication(processIdentifier: pid)?.bundleIdentifier.map(lineUpBundleIDs.contains) ?? false
+    }
+
+    /// Where the next lined-up window goes: at `x`, or as far right as still fits in `area`
+    /// (never left of it), so windows past the right end pile up at the end.
+    static func lineUpX(width: CGFloat, at x: CGFloat, in area: CGRect) -> CGFloat {
+        max(area.minX, min(x, area.maxX - width))
+    }
+
+    /// The order to line windows up in: main windows first, then left to right as they are.
+    static func lineUpOrder(isMain: [Bool], minX: [CGFloat]) -> [Int] {
+        isMain.indices.sorted { a, b in
+            isMain[a] != isMain[b] ? isMain[a] : minX[a] < minX[b]
+        }
     }
 
     /// Lines up `window` with the app's other windows on this desktop (queue only).
@@ -221,22 +234,31 @@ final class WindowFiller: @unchecked Sendable {
         lineUpWindows(group, screens: screens)
     }
 
-    /// Lines up one app's windows (queue only): each fills the fill area's height at the area's
-    /// left edge, on top of each other. The main window takes its smallest width (asked for 1pt,
-    /// the app clamps it), and the others take the main window's width (or their own smallest
-    /// width, if that's wider or the main window isn't among them).
+    /// Lines up one app's windows on each screen (queue only): each fills the fill area's height,
+    /// left to right from the area's left edge. The main window takes its smallest width (asked
+    /// for 1pt, the app clamps it), and the others take the main window's width (or their own
+    /// smallest width, if that's wider or the main window isn't on that screen).
     private func lineUpWindows(_ group: [(window: AXUIElement, current: CGRect)], screens: [ScreenArea]) {
-        let mainIndex = group.firstIndex {
-            Self.lineUpMainWindowIDs.contains(Self.attribute($0.window, kAXIdentifierAttribute) as? String ?? "")
-        }
-        var width: CGFloat = 1
-        for k in mainIndex.map({ [$0] + group.indices.filter { $0 != mainIndex } }) ?? Array(group.indices) {
-            let (window, current) = group[k]
-            guard let screen = screens.max(by: { Self.overlap($0.frame, current) < Self.overlap($1.frame, current) })
+        var byScreen: [Int: [(window: AXUIElement, current: CGRect)]] = [:]
+        for item in group {
+            guard let i = screens.indices.max(by: { Self.overlap(screens[$0].frame, item.current) < Self.overlap(screens[$1].frame, item.current) })
             else { continue }
-            let area = Self.filledFrame(visible: screen.visible)
-            Self.setFrame(CGRect(x: area.minX, y: area.minY, width: width, height: area.height), of: window, from: current)
-            if k == mainIndex { width = Self.frame(of: window)?.width ?? 1 }
+            byScreen[i, default: []].append(item)
+        }
+        for (i, items) in byScreen {
+            let area = Self.filledFrame(visible: screens[i].visible)
+            let isMain = items.map { Self.lineUpMainWindowIDs.contains(Self.attribute($0.window, kAXIdentifierAttribute) as? String ?? "") }
+            var x = area.minX
+            var askedWidth: CGFloat = 1
+            for k in Self.lineUpOrder(isMain: isMain, minX: items.map(\.current.minX)) {
+                let (window, current) = items[k]
+                Self.setFrame(CGRect(x: x, y: area.minY, width: askedWidth, height: area.height), of: window, from: current)
+                let width = Self.frame(of: window)?.width ?? current.width
+                if isMain[k] { askedWidth = width }
+                let placed = CGRect(x: Self.lineUpX(width: width, at: x, in: area), y: area.minY, width: width, height: area.height)
+                if placed.minX != x { Self.setFrame(placed, of: window) }
+                x = placed.maxX + Self.lineUpGap
+            }
         }
     }
 
